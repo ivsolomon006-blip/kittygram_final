@@ -1,0 +1,93 @@
+name: Kittygram CI/CD
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Check backend and repository files
+        run: |
+          pip install ruff==0.11.13 pytest==8.4.1 PyYAML==6.0.2
+          ruff check backend
+          pytest -c /dev/null tests/test_files.py -q
+          cmp kittygram_workflow.yml .github/workflows/main.yml
+      - name: Run Kittygram and application tests
+        run: |
+          cp .env.example .env
+          docker compose up --build -d
+          docker compose exec -T backend python manage.py test cats
+          docker compose run --rm --no-deps -e CI=true frontend npm test -- --watchAll=false --runInBand
+          curl -fsS --retry 10 --retry-connrefused http://localhost:9000/kittygram/ | grep -q Kittygram
+          curl -fsS http://localhost:9000/kittygram/django-static/admin/css/base.css -o /dev/null
+          curl -fsSL http://localhost:9000/kittygram/admin/ | grep -q csrfmiddlewaretoken
+          status=$(curl -sS -o response.json -w '%{http_code}' -d 'username=ci&password=' http://localhost:9000/kittygram/api/users/)
+          test "$status" = 400
+          python -c "import json; assert 'password' in json.load(open('response.json'))"
+      - if: failure()
+        run: docker compose logs
+  publish:
+    needs: tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - {directory: backend, image: kittygram_backend}
+          - {directory: frontend, image: kittygram_frontend}
+          - {directory: nginx, image: kittygram_gateway}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.directory }}
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ github.sha }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    concurrency: kittygram-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy tested images
+        env:
+          HOST: ${{ secrets.SSH_HOST }}
+          LOGIN: ${{ secrets.SSH_USER }}
+          KEY: ${{ secrets.SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          remote="$LOGIN@$HOST"
+          ssh "$remote" 'mkdir -p ~/kittygram && test -s ~/kittygram/.env'
+          scp docker-compose.production.yml "$remote:kittygram/docker-compose.production.yml"
+          ssh "$remote" "cd ~/kittygram && export DOCKERHUB_USERNAME='$DOCKERHUB_USERNAME' IMAGE_TAG='$GITHUB_SHA' && docker compose -f docker-compose.production.yml pull && docker compose -f docker-compose.production.yml up -d --force-recreate && curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:9000/kittygram/ -o /dev/null"
+  notify:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -fsS -o /dev/null "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=$CHAT_ID" \
+            --data-urlencode "text=Kittygram обновлён. Сборка $GITHUB_SHA прошла тесты и развёрнута на сервере."

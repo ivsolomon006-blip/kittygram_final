@@ -13,7 +13,6 @@ KITTYGRAM_DOMAIN_KEY = 'kittygram_domain'
 TASKI_DOMAIN_KEY = 'taski_domain'
 DOCKERFILE_NAME = 'Dockerfile'
 DOCKERHUB_USERNAME_KEY = 'dockerhub_username'
-EDU_PROVISIONING_ID_KEY = 'EDU_PROVISIONING_ID'
 WORKFLOW_FILE = 'kittygram_workflow.yml'
 DOCKER_COMPOSE_PROD_FILE_NAME = 'docker-compose.production.yml'
 
@@ -106,7 +105,6 @@ def expected_deploy_info_file_content() -> dict[str, str]:
         TASKI_DOMAIN_KEY: 'ссылка для доступа к проекту `Taski`',
         KITTYGRAM_DOMAIN_KEY: 'ссылка для доступа к проекту Kittygram',
         'dockerhub_username': 'ваше имя пользователя на Docker Hub',
-        EDU_PROVISIONING_ID_KEY: 'идентификатор выделенного ресурса',
     }
 
 

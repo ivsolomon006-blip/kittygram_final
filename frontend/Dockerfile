@@ -7,6 +7,7 @@ COPY package-lock.json package-lock.json
 RUN npm ci
 
 COPY . .
+ENV PUBLIC_URL=/kittygram
 RUN npm run build
 RUN npm install --global http-server
 
