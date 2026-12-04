@@ -65,20 +65,45 @@ jobs:
       - uses: actions/checkout@v4
       - name: Deploy tested images
         env:
+          PORT: ${{ secrets.SSH_PORT }}
           HOST: ${{ secrets.SSH_HOST }}
           LOGIN: ${{ secrets.SSH_USER }}
           KEY: ${{ secrets.SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${HOST//[[:space:]]/}" ]] || missing+=(SSH_HOST)
+          [[ -n "${LOGIN//[[:space:]]/}" ]] || missing+=(SSH_USER)
+          [[ -n "${KEY//[[:space:]]/}" ]] || missing+=(SSH_KEY)
+          [[ -n "${KNOWN_HOSTS//[[:space:]]/}" ]] || missing+=(SSH_KNOWN_HOSTS)
+          if (( ${#missing[@]} )); then
+            echo "::error::Добавьте в Repository secrets: ${missing[*]}"
+            exit 1
+          fi
+          PORT=${PORT:-22}
+          if [[ ! "$HOST" =~ ^[[:alnum:]][[:alnum:].-]*$ || ! "$LOGIN" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]]; then
+            echo "::error::SSH_HOST должен содержать IP (IPv4) или DNS-имя, SSH_USER — имя пользователя Linux."
+            exit 1
+          fi
+          if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
+            echo "::error::Проверьте SSH_PORT (1–65535). По умолчанию используется 22."
+            exit 1
+          fi
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          umask 077
+          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          if ! ssh-keygen -y -P '' -f ~/.ssh/id_ed25519 >/dev/null 2>&1; then
+            echo "::error::SSH_KEY должен содержать полный приватный ключ для деплоя без парольной фразы."
+            exit 1
+          fi
+          options=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -i ~/.ssh/id_ed25519)
           remote="$LOGIN@$HOST"
-          ssh "$remote" 'mkdir -p ~/kittygram && test -s ~/kittygram/.env'
-          scp docker-compose.production.yml "$remote:kittygram/docker-compose.production.yml"
-          ssh "$remote" "cd ~/kittygram && export DOCKERHUB_USERNAME='$DOCKERHUB_USERNAME' IMAGE_TAG='$GITHUB_SHA' && docker compose -f docker-compose.production.yml pull && docker compose -f docker-compose.production.yml up -d --force-recreate && curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:9000/kittygram/ -o /dev/null"
+          ssh -p "$PORT" "${options[@]}" "$remote" 'mkdir -p ~/kittygram && { test -s ~/kittygram/.env || { echo "Создайте ~/kittygram/.env на сервере"; exit 1; }; }'
+          scp -P "$PORT" "${options[@]}" docker-compose.production.yml "$remote:kittygram/docker-compose.production.yml"
+          ssh -p "$PORT" "${options[@]}" "$remote" "cd ~/kittygram && export DOCKERHUB_USERNAME='$DOCKERHUB_USERNAME' IMAGE_TAG='$GITHUB_SHA' && docker compose -f docker-compose.production.yml pull && docker compose -f docker-compose.production.yml up -d --force-recreate && curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:9000/kittygram/ -o /dev/null"
   notify:
     needs: deploy
     runs-on: ubuntu-latest
