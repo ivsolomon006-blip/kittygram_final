@@ -57,62 +57,54 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ github.sha }}
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest
-  deploy:
+  local_check:
+    name: Проверка опубликованных образов на localhost
     needs: publish
     runs-on: ubuntu-latest
-    concurrency: kittygram-server
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      IMAGE_TAG: ${{ github.sha }}
+      COMPOSE_FILE: docker-compose.production.yml
     steps:
       - uses: actions/checkout@v4
-      - name: Deploy tested images
-        env:
-          PORT: ${{ secrets.SSH_PORT }}
-          HOST: ${{ secrets.SSH_HOST }}
-          LOGIN: ${{ secrets.SSH_USER }}
-          KEY: ${{ secrets.SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Запуск образов текущего коммита
+        run: |
+          cp .env.example .env
+          docker compose pull
+          docker compose up --no-build -d
+      - name: Проверка сайта, статики и API
         run: |
           set -euo pipefail
-          missing=()
-          [[ -n "${HOST//[[:space:]]/}" ]] || missing+=(SSH_HOST)
-          [[ -n "${LOGIN//[[:space:]]/}" ]] || missing+=(SSH_USER)
-          [[ -n "${KEY//[[:space:]]/}" ]] || missing+=(SSH_KEY)
-          [[ -n "${KNOWN_HOSTS//[[:space:]]/}" ]] || missing+=(SSH_KNOWN_HOSTS)
-          if (( ${#missing[@]} )); then
-            echo "::error::Добавьте в Repository secrets: ${missing[*]}"
-            exit 1
-          fi
-          PORT=${PORT:-22}
-          if [[ ! "$HOST" =~ ^[[:alnum:]][[:alnum:].-]*$ || ! "$LOGIN" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]]; then
-            echo "::error::SSH_HOST должен содержать IP (IPv4) или DNS-имя, SSH_USER — имя пользователя Linux."
-            exit 1
-          fi
-          if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
-            echo "::error::Проверьте SSH_PORT (1–65535). По умолчанию используется 22."
-            exit 1
-          fi
-          install -d -m 700 ~/.ssh
-          umask 077
-          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/id_ed25519
-          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
-          if ! ssh-keygen -y -P '' -f ~/.ssh/id_ed25519 >/dev/null 2>&1; then
-            echo "::error::SSH_KEY должен содержать полный приватный ключ для деплоя без парольной фразы."
-            exit 1
-          fi
-          options=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -i ~/.ssh/id_ed25519)
-          remote="$LOGIN@$HOST"
-          ssh -p "$PORT" "${options[@]}" "$remote" 'mkdir -p ~/kittygram && { test -s ~/kittygram/.env || { echo "Создайте ~/kittygram/.env на сервере"; exit 1; }; }'
-          scp -P "$PORT" "${options[@]}" docker-compose.production.yml "$remote:kittygram/docker-compose.production.yml"
-          ssh -p "$PORT" "${options[@]}" "$remote" "cd ~/kittygram && export DOCKERHUB_USERNAME='$DOCKERHUB_USERNAME' IMAGE_TAG='$GITHUB_SHA' && docker compose -f docker-compose.production.yml pull && docker compose -f docker-compose.production.yml up -d --force-recreate && curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:9000/kittygram/ -o /dev/null"
-  notify:
-    needs: deploy
-    runs-on: ubuntu-latest
-    steps:
-      - name: Notify Telegram
+          url=http://127.0.0.1:9000/kittygram
+          curl --retry 12 --retry-connrefused --retry-delay 2 -fsS "$url/" -o index.html
+          grep -q Kittygram index.html
+          curl -fsS "$url/django-static/admin/css/base.css" -o base.css
+          test -s base.css
+          status=$(curl -sS -o response.json -w '%{http_code}' -d 'username=ci&password=' "$url/api/users/")
+          test "$status" = 400
+          python -c "import json; assert 'password' in json.load(open('response.json'))"
+          docker compose ps -a
+      - if: failure()
+        run: docker compose logs --no-color --tail=80
+      - name: Записать результат проверки
+        run: echo "Образы коммита \`$GITHUB_SHA\` запущены на GitHub runner. Главная страница, CSS и API проверены." >> "$GITHUB_STEP_SUMMARY"
+      - name: Уведомить в Telegram, если он подключён
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          if [[ -z "$BOT_TOKEN" && -z "$CHAT_ID" ]]; then
+            echo "Telegram не настроен. Результат доступен в Summary." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$BOT_TOKEN" || -z "$CHAT_ID" ]]; then
+            echo "::error::Для Telegram укажите оба секрета TELEGRAM_TOKEN и TELEGRAM_CHAT_ID."
+            exit 1
+          fi
           curl -fsS -o /dev/null "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=$CHAT_ID" \
-            --data-urlencode "text=Kittygram обновлён. Сборка $GITHUB_SHA прошла тесты и развёрнута на сервере."
+            --data-urlencode "text=Kittygram: образы $GITHUB_SHA опубликованы и проверены на localhost в GitHub Actions."
